@@ -15,6 +15,7 @@ $tenantContext = tenantContext();
             <h4 class="mb-0"><span id="soPageHeading">Sales Order</span> <span class="text-muted fw-normal fs-5" id="soDocCode"></span></h4>
             <span id="soStatusBadge"></span>
             <span id="soSentBadge"></span>
+            <span id="soLockBadge"></span>
             <span id="soHeaderEditBtnSlot"></span>
         </div>
     </div>
@@ -291,7 +292,7 @@ $tenantContext = tenantContext();
 @includeOnce('app.components.drawers.sales-returns.add-edit')
 @endif
 @if($tenantContext->canDo('proforma_invoices', 'create') && Service_CompanySettings::isProformaInvoiceEnabled(tenantContext()->companyId))
-@includeOnce('app.components.drawers.proforma-invoices.add')
+@include('app.components.drawers.proforma-invoices.add-edit', ['pfContext' => 'so'])
 @endif
 
 
@@ -478,6 +479,8 @@ const refreshSalesOrderReturns = async function(soId) {
 
 
 let _pfList = [];
+let _pfAutoOpenHandled  = false;
+let _pfReturnToPiDetail = false; // true when drawer opened via ?edit_pi= or ?refresh_pi= from PI detail page
 
 const refreshSalesOrderProformas = async function(soId, soStatus) {
 
@@ -513,24 +516,45 @@ const refreshSalesOrderProformas = async function(soId, soStatus) {
         let html = '';
         data.forEach(pf => {
             const s = pfStatusMap[pf.status] || [pf.status, 'secondary'];
-            const outdatedBadge = pf.is_outdated
-                ? `<span class="badge badge-sm bg-label-warning ms-1">Outdated</span>`
+            const outdatedIcon = pf.is_outdated
+                ? `<a href="/sales/proforma-invoices/${pf.id}/" class="text-warning ms-1" title="Sales order has been updated since this proforma was created"><i class="bx bx-error-circle"></i></a>`
                 : '';
             const sendBtn = pf.status !== 'cancelled'
                 ? `<a href="javascript:void(0);" class="btn btn-icon text-warning" onclick="pfPickerSendBtn(this,'send',${pf.id})" title="Send"><i class="icon-base bx bx-send"></i></a>`
                 : '';
+            @if($tenantContext->canDo('proforma_invoices', 'create'))
+            const editBtn = pf.status !== 'cancelled'
+                ? `<a href="javascript:void(0);" class="btn btn-icon text-secondary" onclick="openEditProforma(${pf.id}, ${soId})" title="Edit"><i class="icon-base bx bx-edit"></i></a>`
+                : '';
+            @else
+            const editBtn = '';
+            @endif
             html += `<tr>
                 <td><a href="/sales/proforma-invoices/${pf.id}/" class="text-primary fw-medium">${pf.proforma_number}</a></td>
                 <td>${formatMySqlDate(pf.proforma_date)}</td>
-                <td><span class="badge badge-sm bg-label-${s[1]}">${s[0]}</span>${outdatedBadge}</td>
+                <td><span class="badge badge-sm bg-label-${s[1]}">${s[0]}</span>${outdatedIcon}</td>
                 <td class="text-end">${formatCurrency(pf.grand_total)}</td>
                 <td>${pf.created_by_name ?? '-'}</td>
                 <td class="text-end">
-                    <a href="/sales/proforma-invoices/${pf.id}/" class=" btn btn-icon text-primary"><i class="icon-base bx bx-show"></i></a>${sendBtn}
+                    <a href="/sales/proforma-invoices/${pf.id}/" class="btn btn-icon text-primary"><i class="icon-base bx bx-show"></i></a>${editBtn}${sendBtn}
                 </td>
             </tr>`;
         });
         tbody.innerHTML = html;
+
+        if (!_pfAutoOpenHandled) {
+            _pfAutoOpenHandled = true;
+            const urlParams   = new URLSearchParams(window.location.search);
+            const editPiId    = urlParams.get('edit_pi');
+            const refreshPiId = urlParams.get('refresh_pi');
+            if (editPiId || refreshPiId) {
+                history.replaceState(null, '', window.location.pathname);
+                const targetId = parseInt(editPiId || refreshPiId, 10);
+                _pfReturnToPiDetail = true;
+                if (editPiId) openEditProforma(targetId, soId);
+                else openRefreshProforma(targetId, soId);
+            }
+        }
 
     } catch (error) {
         notyf.error("Unable to load proforma invoices");
@@ -538,543 +562,16 @@ const refreshSalesOrderProformas = async function(soId, soStatus) {
 };
 
 
-const _recalcPfTotals = function() {
-    clearTimeout(_pfComputeTimer);
-    _pfComputeTimer = setTimeout(_fetchPfComputedTotals, 300);
-};
-
-const _fetchPfComputedTotals = async function() {
-    const ctx = _pfCtx;
-    if (!ctx) return;
-    const totalsEl = document.getElementById('pfDrawerTotals');
-    if (totalsEl) totalsEl.style.opacity = '0.4';
-    const rows = document.querySelectorAll('#pfDrawerItemsBody tr[data-item-idx]');
-    const items = [];
-    let subtotal = 0;
-
-    rows.forEach(row => {
-        const idx      = parseInt(row.dataset.itemIdx, 10);
-        const orig     = ctx.items[idx];
-        const newQty   = parseFloat(unformatNumber(row.querySelector('.pf-qty-input')?.value)) || 0;
-        const origQty  = parseFloat(orig.quantity) || 1;
-        const ratio    = origQty !== 0 ? newQty / origQty : 0;
-        const itemAmount = parseFloat(orig.line_total) * ratio;
-        row.querySelector('.pf-cell-amount').textContent = formatCurrency(itemAmount);
-        subtotal += parseFloat(orig.unit_price) * newQty;
-        if (newQty <= 0) return;
-        const ti = Array.isArray(orig.tax_info) ? orig.tax_info : [];
-        items.push({
-            product_id:         parseInt(orig.product_id),
-            quantity:           newQty,
-            unit_price:         parseFloat(orig.unit_price),
-            item_discount_type: 'flat',
-            item_discount:      parseFloat(orig.discount_amount || 0) * ratio,
-            tax_info:           ti.map(t => ({ id: t.id, name: t.name, rate: parseFloat(t.rate || 0), type: t.type || 'percentage', gst_component: t.gst_component || 'none' })),
-            tax_classification_code: orig.tax_classification_code || '',
-        });
-    });
-
-    if (items.length === 0) {
-        if (totalsEl) totalsEl.style.opacity = '';
-        document.getElementById('pfDSubtotal').textContent   = formatCurrency(0);
-        document.getElementById('pfDGrandTotal').textContent = formatCurrency(0);
-        document.getElementById('pfDItemDiscRow').classList.add('d-none');
-        document.getElementById('pfDOrderDiscRow').classList.add('d-none');
-        document.getElementById('pfDRoundOffRow').classList.add('d-none');
-        document.getElementById('pfDGstRowsGroup').innerHTML =
-            '<tr><th class="ps-0 text-muted fw-normal">Tax</th><td class="text-end">-</td></tr>';
-        return;
-    }
-
-    const ro = window.sysDefaultConfig?.roundOff || {};
-
-    try {
-        const resp = await api.post('/compute/document-totals', {
-            document_type:       'pi',
-            items:               items,
-            ...(function() {
-                const _pfDiscInfo = ctx.discount_info || {};
-                const _pfSoBase   = parseFloat(ctx.subtotal_after_item_discount || 0);
-                const _pfSoFlat   = parseFloat(ctx.order_discount_amount || 0);
-                let   _pfDiscRate = 0;
-                if (_pfDiscInfo.type === 'percent' && parseFloat(_pfDiscInfo.value || 0) > 0) {
-                    _pfDiscRate = parseFloat(_pfDiscInfo.value);
-                } else if (_pfSoBase > 0 && _pfSoFlat > 0) {
-                    _pfDiscRate = (_pfSoFlat / _pfSoBase) * 100;
-                }
-                return { order_discount: _pfDiscRate, order_discount_type: 'percentage' };
-            })(),
-            adjustment_amount:   parseFloat(ctx.adjustment_amount || 0),
-            adjustment_label:    ctx.adjustment_label || '',
-            round_off_requested: (ro.mode || 'off') === 'manual' && pfRoundOffEnabled,
-            round_off_config:    { mode: ro.mode || 'off', round_to: ro.roundTo || 1, method: ro.method || 'nearest' },
-            gst_config:          {
-                company_gstin:          window.sysDefaultConfig?.company?.gstin || '',
-                company_state:          window.sysDefaultConfig?.company?.state || '',
-                billing_address_gstin:  _pfBillAddrData?.gstin || '',
-                billing_address_state:  _pfBillAddrData?.state || '',
-                customer_gstin:         ctx.customer_gstin || '',
-                customer_gst_treatment: ctx.customer_gst_treatment,
-                reverse_charge:         document.getElementById('pfReverseCharge')?.checked || false,
-            },
-        });
-        const computed       = resp.data.data;
-        const gstSummary     = computed.gst_summary || {};
-        const roundOff       = parseFloat(computed.round_off)            || 0;
-        const grandTotal     = parseFloat(computed.grand_total)          || 0;
-        const itemDiscTotal  = parseFloat(computed.item_discount_total   || 0);
-        const orderDiscTotal = parseFloat(computed.order_discount_amount || 0);
-
-        document.getElementById('pfDSubtotal').textContent   = formatCurrency(subtotal,   { maximumFractionDigits: 2 });
-        document.getElementById('pfDGrandTotal').textContent = formatCurrency(grandTotal, { maximumFractionDigits: 2 });
-
-        document.getElementById('pfDItemDiscRow').classList.toggle('d-none', itemDiscTotal < 0.001);
-        if (itemDiscTotal >= 0.001)  document.getElementById('pfDItemDisc').textContent  = '- ' + formatCurrency(itemDiscTotal,  { maximumFractionDigits: 2 });
-        document.getElementById('pfDOrderDiscRow').classList.toggle('d-none', orderDiscTotal < 0.001);
-        if (orderDiscTotal >= 0.001) document.getElementById('pfDOrderDisc').textContent = '- ' + formatCurrency(orderDiscTotal, { maximumFractionDigits: 2 });
-
-        // Render CGST/SGST or IGST breakdown rows
-        const isRcm   = document.getElementById('pfReverseCharge')?.checked || false;
-        const rcmLbl  = isRcm ? ' <small class="text-muted">(RCM)</small>' : '';
-        const rcmCls  = isRcm ? 'text-muted' : '';
-        let gstHtml = '';
-        if (gstSummary.is_intra_state) {
-            const cgst = parseFloat(computed.cgst_amount || 0);
-            const sgst = parseFloat(computed.sgst_amount || 0);
-            gstHtml += `<tr><th class="ps-0 text-muted fw-normal">CGST${rcmLbl}</th><td class="text-end ${rcmCls}">${formatCurrency(cgst)}</td></tr>`;
-            gstHtml += `<tr><th class="ps-0 text-muted fw-normal">SGST / UTGST${rcmLbl}</th><td class="text-end ${rcmCls}">${formatCurrency(sgst)}</td></tr>`;
-        } else {
-            const igst = parseFloat(computed.igst_amount || 0);
-            gstHtml += `<tr><th class="ps-0 text-muted fw-normal">IGST${rcmLbl}</th><td class="text-end ${rcmCls}">${formatCurrency(igst)}</td></tr>`;
-        }
-        const cess = parseFloat(computed.cess_amount || 0);
-        if (cess > 0) {
-            gstHtml += `<tr><th class="ps-0 text-muted fw-normal">Cess${rcmLbl}</th><td class="text-end ${rcmCls}">${formatCurrency(cess)}</td></tr>`;
-        }
-        document.getElementById('pfDGstRowsGroup').innerHTML = gstHtml;
-        document.getElementById('pfRcmNotice')?.classList.toggle('d-none', !isRcm);
-
-        document.getElementById('pfDRoundOffRow').classList.toggle('d-none', roundOff === 0);
-        if (roundOff !== 0) document.getElementById('pfDRoundOff').textContent = (roundOff < 0 ? '− ' : '+ ') + formatCurrency(Math.abs(roundOff));
-    } catch(e) {
-        // silently leave totals as-is on network error
-    } finally {
-        if (totalsEl) totalsEl.style.opacity = '';
-    }
-};
-
 const openCreateProforma = async function() {
-
     const soId = _soDetails?.id;
     if (!soId) return;
-
     try {
         const res = await api.get('/sales/proforma-invoices/form-context', { params: { so_id: soId } });
-        const ctx = res.data.data;
-
-        document.getElementById('pfFormSoId').value = soId;
-        document.getElementById('pfNumberPreview').value = ctx.proforma_number_preview || '';
-        document.getElementById('pfNumberSuggested').value = ctx.proforma_number_preview || '';
-
-        initDatePicker('#pfProformaDate');
-        datePickerSetDate('#pfProformaDate', ctx.proforma_date);
-
-        // Valid Until — init picker and auto-populate from form-context (computed server-side from company settings)
-        initDatePicker('#pfValidUntilDate');
-        datePickerSetDate('#pfValidUntilDate', ctx.default_valid_until || '');
-
-        document.getElementById('pfNotes').value = ctx.notes || '';
-
-        // Payment Terms — read-only display
-        document.getElementById('pfPaymentTermsDisplay').value = ctx.payment_terms_text || '';
-
-        // Populate items
-        const tbody = document.getElementById('pfDrawerItemsBody');
-        if (!ctx.items || !ctx.items.length) {
-            tbody.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-3">No items</td></tr>`;
-        } else {
-            let html = '';
-            ctx.items.forEach((item, i) => {
-                const discInfo  = item.discount_info || {};
-                const discAmt   = parseFloat(item.discount_amount || 0);
-                const discLabel = discInfo.type === 'percent' && parseFloat(discInfo.value || 0) > 0
-                    ? parseFloat(discInfo.value) + '%'
-                    : (discAmt > 0 ? formatCurrency(discAmt) : '—');
-                const taxArr   = Array.isArray(item.tax_info) ? item.tax_info : [];
-                const taxLabel = taxArr.map(t => t.name).filter(Boolean).join(', ') || '—';
-                const hsnCode  = item.tax_classification_code || '—';
-                html += `<tr data-item-idx="${i}">
-                    <td class="p-2">${i + 1}</td>
-                    <td class="p-2">
-                        <div class="fw-medium">${item.product_name || ''}</div>
-                        ${item.sku ? `<div class="text-muted small">${item.sku}</div>` : ''}
-                    </td>
-                    <td class="p-2">${hsnCode}</td>
-                    <td class="p-2 text-end">
-                        <span class="fw-medium">${formatQty(item.quantity)}</span>
-                        <input type="hidden" class="pf-qty-input" value="${item.quantity}" />
-                        ${item.uom_code ? `<span class="fs-tiny mt-1 d-block text-primary fw-semibold">UOM: ${item.uom_code}</span>` : ''}
-                    </td>
-                    <td class="p-2 text-end">${formatCurrency(item.unit_price)}</td>
-                    <td class="p-2 text-end">${discLabel}</td>
-                    <td class="p-2">${taxLabel}</td>
-                    <td class="p-2 text-end fw-semibold pf-cell-amount">${formatCurrency(item.line_total)}</td>
-                </tr>`;
-            });
-            tbody.innerHTML = html;
-        }
-
-        // Initial totals — fetched via compute API
-        _pfCtx = ctx;
-        pfRoundOffEnabled = parseFloat(ctx.round_off_amount || 0) !== 0;
-        _recalcPfTotals();
-
-        // Billing address dropdown
-        _pfBillAddrSource            = null;
-        _pfBillAddrData              = {};
-        _pfBillAddrCustomerAddresses = ctx.customer_billing_addresses || [];
-        _pfGstStates                 = ctx.gst_states || {};
-        const pfBillSelect = jQuery('#pfBillingAddressId');
-        pfBillSelect.empty().append('<option value="">Select address...</option>');
-        _pfBillAddrCustomerAddresses.forEach(addr => pfBillSelect.append(new Option(addr.label, addr.id)));
-        initSelect2('#pfBillingAddressId', {
-            dropdownParent: jQuery('#addProformaInvoice'),
-            placeholder: 'Select address...',
-            allowClear: true,
-            onChange: _pfBillingAddressChanged,
-        });
-
-        const snapBill = ctx.billing_address_snapshot || {};
-        const matchedBillAddr = snapBill.id
-            ? _pfBillAddrCustomerAddresses.find(a => String(a.id) === String(snapBill.id))
-            : null;
-        if (matchedBillAddr) {
-            pfBillSelect.val(matchedBillAddr.id).trigger('change');
-        } else if (_pfBillAddrCustomerAddresses.length === 1) {
-            pfBillSelect.val(_pfBillAddrCustomerAddresses[0].id).trigger('change');
-        } else if (snapBill && Object.keys(snapBill).length > 0) {
-            _pfBillAddrData = snapBill;
-            const parts = [snapBill.address_line1, snapBill.address_line2, snapBill.city, snapBill.state].filter(Boolean);
-            const label = parts.length > 0 ? ('Saved — ' + parts.join(', ')) : 'Saved address';
-            pfBillSelect.append(new Option(label, '_snapshot'));
-            pfBillSelect.val('_snapshot').trigger('change');
-        } else {
-            pfBillSelect.trigger('change');
-        }
-
-        // Reset Reverse Charge toggle and RCM notice
-        const rcEl = document.getElementById('pfReverseCharge');
-        if (rcEl) {
-            rcEl.checked = false;
-            document.getElementById('pfRcmNotice')?.classList.add('d-none');
-            rcEl.addEventListener('change', _recalcPfTotals);
-            rcEl.addEventListener('change', function() {
-                document.getElementById('pfRcmNotice')?.classList.toggle('d-none', !this.checked);
-            });
-        }
-
-        // T&C editor — collapse and store default value; Jodit lazy-inited on first Show
-        resetPfTermsEditor();
-        _pfTermsValue = ctx.default_terms_conditions || '';
-
-        // Store context on form for submit
-        document.getElementById('addProformaForm').dataset.ctx = JSON.stringify(ctx);
-
-        cleanFormInputFeedback(document.getElementById('addProformaForm'));
-
-        const offcanvas = new bootstrap.Offcanvas(document.getElementById('addProformaInvoice'));
-        offcanvas.show();
-
+        window.pfDrawerOpenCreate(res.data.data);
     } catch (err) {
         handleApiError(err);
     }
 };
-
-
-/* ===================================================
-   PROFORMA INVOICE — TERMS & CONDITIONS EDITOR
-   (collapsed by default, Jodit lazy-inited on first open)
-=================================================== */
-let _pfTermsJodit = null;
-let _pfTermsValue = '';
-
-const resetPfTermsEditor = function() {
-    if (_pfTermsJodit) { _pfTermsJodit.destruct(); _pfTermsJodit = null; }
-    _pfTermsValue = '';
-    document.getElementById('pfTermsEditorWrap').classList.add('d-none');
-    document.getElementById('pfTermsToggle').textContent = 'Show';
-};
-
-const togglePfTermsEditor = function() {
-    const wrap = document.getElementById('pfTermsEditorWrap');
-    const isHidden = wrap.classList.toggle('d-none');
-    document.getElementById('pfTermsToggle').textContent = isHidden ? 'Show' : 'Hide';
-    if (!isHidden && !_pfTermsJodit) {
-        _pfTermsJodit = Jodit.make('#pfTermsInput', {
-            height: 200,
-            buttons: 'bold,italic,underline,strikethrough,|,ul,ol,|,left,center,right,|,hr,|,undo,redo',
-            toolbarAdaptive: false,
-            showCharsCounter: false,
-            showWordsCounter: false,
-            showXPathInStatusbar: false,
-            addNewLine: false,
-            askBeforePasteHTML: false,
-            defaultActionOnPaste: 'insert_clear_html',
-        });
-        _pfTermsJodit.value = _pfTermsValue;
-    }
-};
-
-const getPfTermsValue = function() {
-    const html = _pfTermsJodit ? _pfTermsJodit.value : _pfTermsValue;
-    return isHtmlEmpty(html) ? '' : html;
-};
-
-
-/* ===================================================
-   PROFORMA INVOICE — BILLING ADDRESS
-=================================================== */
-let _pfBillAddrSource            = null;
-let _pfBillAddrData              = {};
-let _pfBillAddrCustomerAddresses = [];
-let _pfGstStates                 = {};
-let pfRoundOffEnabled            = false;
-let _pfCtx                       = null;
-let _pfComputeTimer              = null;
-
-const _pfResolvePosDisplay = function(gstin, state, ctx) {
-    const posEl = document.getElementById('pfPlaceOfSupply');
-    if (!posEl) return;
-    const g = (gstin || '').trim();
-    if (g.length === 15) {
-        const code = g.substring(0, 2);
-        const name = _pfGstStates[code];
-        if (name) { posEl.textContent = `${name} (${code})`; return; }
-    }
-    if (state) { posEl.textContent = state; return; }
-    const posName = (ctx || {}).place_of_supply_name || '';
-    const posCode = (ctx || {}).place_of_supply_code || '';
-    posEl.textContent = posName
-        ? (posCode ? `${posName} (${posCode})` : posName)
-        : '— unknown, will default to IGST —';
-};
-
-const _pfSyncBillingAddressJson = function() {
-    document.getElementById('pfBillingAddressJson').value =
-        (_pfBillAddrData && Object.keys(_pfBillAddrData).length > 0) ? JSON.stringify(_pfBillAddrData) : '';
-};
-
-const _pfFormatAddrDisplay = function(addr) {
-    if (!addr || !Object.keys(addr).length) return '—';
-    const lines = [];
-    if (addr.attention) lines.push(`<strong>${addr.attention}</strong>`);
-    const street = [addr.address_line1, addr.address_line2].filter(Boolean).join(', ');
-    if (street) lines.push(street);
-    const cityState = [addr.city, addr.state].filter(Boolean).join(', ');
-    if (cityState || addr.postal_code) lines.push([cityState, addr.postal_code].filter(Boolean).join(' – '));
-    if (addr.gstin) lines.push(`<span class="text-muted">GSTIN: ${addr.gstin}</span>`);
-    return lines.join('<br>');
-};
-
-// Unselected: select visible, no cancel, no change/edit
-const _pfHideBillDisplay = function() {
-    document.getElementById('pfBillAddrDisplayWrap').classList.add('d-none');
-    document.getElementById('pfBillAddrSelectWrap').classList.remove('d-none');
-    document.getElementById('pfAddNewBillingAddressBtn').classList.remove('d-none');
-    document.getElementById('pfChangeBillingAddressBtn').classList.add('d-none');
-    document.getElementById('pfEditBillingAddressBtn').classList.add('d-none');
-    document.getElementById('pfCancelBillingAddressBtn').classList.add('d-none');
-};
-
-// Selected: display visible, change+edit visible, add+cancel hidden
-const _pfShowBillDisplay = function(addr) {
-    document.getElementById('pfBillAddrText').innerHTML = _pfFormatAddrDisplay(addr);
-    document.getElementById('pfBillAddrDisplayWrap').classList.remove('d-none');
-    document.getElementById('pfBillAddrSelectWrap').classList.add('d-none');
-    document.getElementById('pfAddNewBillingAddressBtn').classList.add('d-none');
-    document.getElementById('pfChangeBillingAddressBtn').classList.remove('d-none');
-    document.getElementById('pfEditBillingAddressBtn').classList.remove('d-none');
-    document.getElementById('pfCancelBillingAddressBtn').classList.add('d-none');
-};
-
-// Selecting: select visible, add+cancel visible, change+edit+display hidden
-const _pfShowBillSelectForChange = function() {
-    document.getElementById('pfBillAddrDisplayWrap').classList.add('d-none');
-    document.getElementById('pfBillAddrSelectWrap').classList.remove('d-none');
-    document.getElementById('pfAddNewBillingAddressBtn').classList.remove('d-none');
-    document.getElementById('pfChangeBillingAddressBtn').classList.add('d-none');
-    document.getElementById('pfEditBillingAddressBtn').classList.add('d-none');
-    document.getElementById('pfCancelBillingAddressBtn').classList.remove('d-none');
-};
-
-const _pfBillingAddressChanged = function(_this) {
-    const val = _this.value;
-    const ctx = JSON.parse(document.getElementById('addProformaForm').dataset.ctx || '{}');
-    if (!val) {
-        _pfBillAddrSource = null;
-        _pfBillAddrData   = {};
-        _pfHideBillDisplay();
-        document.getElementById('pfBillingAddressJson').value = '';
-        _pfResolvePosDisplay(ctx.customer_gstin || '', '', ctx);
-        return;
-    }
-    if (val === '_snapshot') {
-        _pfBillAddrSource = 'snapshot';
-    } else {
-        _pfBillAddrSource = 'customer';
-        _pfBillAddrData   = _pfBillAddrCustomerAddresses.find(a => String(a.id) === String(val)) || {};
-    }
-    _pfSyncBillingAddressJson();
-    _pfShowBillDisplay(_pfBillAddrData);
-    _pfResolvePosDisplay(_pfBillAddrData.gstin || ctx.customer_gstin || '', _pfBillAddrData.state || '', ctx);
-    _recalcPfTotals();
-};
-
-// Add new billing address on PI
-document.getElementById('pfAddNewBillingAddressBtn')?.addEventListener('click', function() {
-    const ctx = JSON.parse(document.getElementById('addProformaForm').dataset.ctx || '{}');
-    const customerId = ctx.customer_id;
-    if (!customerId) return;
-    openCustomerAddressModal(customerId, 'billing', {
-        onSaved: function(addr) {
-            _pfBillAddrCustomerAddresses.push(addr);
-            const billSelect = jQuery('#pfBillingAddressId');
-            billSelect.append(new Option(addr.label, addr.id));
-            billSelect.val(addr.id).trigger('change');
-        },
-    });
-});
-
-// Change billing address on PI — enter selecting state
-document.getElementById('pfChangeBillingAddressBtn')?.addEventListener('click', () => _pfShowBillSelectForChange());
-
-// Edit billing address on PI — open edit address modal
-document.getElementById('pfEditBillingAddressBtn')?.addEventListener('click', function() {
-    const ctx = JSON.parse(document.getElementById('addProformaForm').dataset.ctx || '{}');
-    const customerId = ctx.customer_id;
-    if (!customerId) return;
-    if (_pfBillAddrSource === 'customer') {
-        const addrId = jQuery('#pfBillingAddressId').val();
-        openCustomerAddressModal(customerId, 'billing', {
-            editId:      addrId,
-            prefillData: _pfBillAddrData,
-            onSaved: function(addr) {
-                _pfBillAddrData = addr;
-                jQuery('#pfBillingAddressId').find(`option[value="${addrId}"]`).text(addr.label);
-                const idx = _pfBillAddrCustomerAddresses.findIndex(a => String(a.id) === String(addrId));
-                if (idx !== -1) _pfBillAddrCustomerAddresses[idx] = addr;
-                _pfSyncBillingAddressJson();
-                _pfShowBillDisplay(addr);
-                _pfResolvePosDisplay(addr.gstin || ctx.customer_gstin || '', addr.state || '', ctx);
-            },
-        });
-    } else {
-        openCustomerAddressModal(null, 'billing', {
-            mode:        'so_local',
-            prefillData: _pfBillAddrData,
-            onSaved: function(addr) {
-                const pfCtx = JSON.parse(document.getElementById('addProformaForm').dataset.ctx || '{}');
-                _pfBillAddrData = addr;
-                _pfSyncBillingAddressJson();
-                _pfShowBillDisplay(addr);
-                _pfResolvePosDisplay(addr.gstin || pfCtx.customer_gstin || '', addr.state || '', pfCtx);
-            },
-        });
-    }
-});
-
-// Cancel billing address change on PI
-document.getElementById('pfCancelBillingAddressBtn')?.addEventListener('click', function() {
-    if (_pfBillAddrData && Object.keys(_pfBillAddrData).length > 0) {
-        _pfShowBillDisplay(_pfBillAddrData);
-    } else {
-        _pfHideBillDisplay();
-    }
-});
-
-
-document.getElementById('pfSaveBtn')?.addEventListener('click', async function() {
-    const form = document.getElementById('addProformaForm');
-    const ctx  = JSON.parse(form.dataset.ctx || '{}');
-
-    // Build items — backend recomputes all financial values; we send raw inputs only.
-    const rows = document.querySelectorAll('#pfDrawerItemsBody tr[data-item-idx]');
-    let piSubtotal = 0, discItemTotal = 0;
-    const items = Array.from(rows).map(row => {
-        const idx     = parseInt(row.dataset.itemIdx, 10);
-        const orig    = ctx.items[idx];
-        const newQty  = parseFloat(unformatNumber(row.querySelector('.pf-qty-input')?.value)) || 0;
-        const origQty = parseFloat(orig.quantity) || 1;
-        const ratio   = origQty !== 0 ? newQty / origQty : 0;
-        const discAmt = parseFloat(orig.discount_amount || 0) * ratio;
-
-        piSubtotal    += parseFloat(orig.unit_price) * newQty;
-        discItemTotal += discAmt;
-
-        return {
-            sales_order_item_id:     orig.sales_order_item_id,
-            product_id:              orig.product_id,
-            product_name:            orig.product_name,
-            sku:                     orig.sku,
-            description:             orig.description,
-            quantity:                newQty,
-            unit_price:              parseFloat(orig.unit_price),
-            discount_amount:         discAmt,
-            discount_info:           orig.discount_info,
-            tax_info:                orig.tax_info,
-            uom_code:                orig.uom_code,
-            product_uom_id:          orig.product_uom_id,
-            tax_classification_type: orig.tax_classification_type,
-            tax_classification_code: orig.tax_classification_code,
-        };
-    });
-
-    // round_off_amount signals intent: non-zero = apply round-off. Backend computes actual value.
-    const roMode   = window.sysDefaultConfig?.roundOff?.mode || 'off';
-    const roundOff = (roMode === 'auto' || (roMode === 'manual' && pfRoundOffEnabled)) ? 1 : 0;
-
-    const _pfDiscInfoS = ctx.discount_info || {};
-    const _pfSoBaseS   = parseFloat(ctx.subtotal_after_item_discount || 0);
-    const _pfSoFlatS   = parseFloat(ctx.order_discount_amount || 0);
-    let   _pfDiscRateS = 0;
-    if (_pfDiscInfoS.type === 'percent' && parseFloat(_pfDiscInfoS.value || 0) > 0) {
-        _pfDiscRateS = parseFloat(_pfDiscInfoS.value);
-    } else if (_pfSoBaseS > 0 && _pfSoFlatS > 0) {
-        _pfDiscRateS = (_pfSoFlatS / _pfSoBaseS) * 100;
-    }
-
-    const payload = {
-        sales_order_id:            parseInt(document.getElementById('pfFormSoId').value),
-        proforma_number:           document.getElementById('pfNumberPreview').value.trim(),
-        proforma_number_suggested: document.getElementById('pfNumberSuggested').value,
-        proforma_date:             document.getElementById('pfProformaDate').value,
-        valid_until:               document.getElementById('pfValidUntilDate').value.trim() || null,
-        payment_terms:             document.getElementById('pfPaymentTermsDisplay').value.trim() || null,
-        notes:                     document.getElementById('pfNotes').value.trim() || null,
-        order_discount_rate:       _pfDiscRateS,
-        discount_info:             ctx.discount_info,
-        round_off_amount:          roundOff,
-        adjustment_label:          ctx.adjustment_label || null,
-        adjustment_amount:         parseFloat(ctx.adjustment_amount || 0),
-        billing_address_snapshot:  JSON.parse(document.getElementById('pfBillingAddressJson').value || 'null') || ctx.billing_address_snapshot,
-        customer_gstin:            (_pfBillAddrData.gstin || ctx.customer_gstin || '').trim().toUpperCase() || null,
-        shipping_address_snapshot: ctx.shipping_address_snapshot,
-        reverse_charge:            document.getElementById('pfReverseCharge')?.checked ? 1 : 0,
-        invoice_terms:             getPfTermsValue(),
-        items:                     items,
-    };
-
-    cleanFormInputFeedback(form);
-
-    try {
-        await api.post('/sales/proforma-invoices', payload);
-        bootstrap.Offcanvas.getInstance(document.getElementById('addProformaInvoice'))?.hide();
-        notyf.success("Proforma invoice created");
-        refreshSalesOrderProformas(_soDetails.id, _soDetails.status);
-    } catch (err) {
-        handleApiError(err, form);
-    }
-});
 
 
 const executeProformaAction = async function(action, pfId) {
@@ -1239,12 +736,18 @@ const renderSODetailsSection = async function(soDetails) {
         document.getElementById('soHeaderEditBtnSlot'),
         statusMap,
         soStatus,
-        { show: soStatus === 'draft' && canDo('sales_orders', 'write'), btnClass: 'so-action-btn', action: isQuotationDoc ? 'edit-quotation' : 'edit' }
+        { show: (soStatus === 'draft' || (soStatus === 'confirmed' && !soDetails.is_locked)) && canDo('sales_orders', 'write'), btnClass: 'so-action-btn', action: isQuotationDoc ? 'edit-quotation' : 'edit' }
     );
     const soSentBadgeEl = document.getElementById('soSentBadge');
     if (soSentBadgeEl) {
         soSentBadgeEl.innerHTML = (isOpenQuotation && soDetails.quote_sent)
             ? '<span class="badge bg-label-success align-middle ms-1">Sent</span>'
+            : '';
+    }
+    const soLockBadgeEl = document.getElementById('soLockBadge');
+    if (soLockBadgeEl) {
+        soLockBadgeEl.innerHTML = soDetails.is_locked
+            ? '<span class="badge bg-label-secondary align-middle ms-1"><i class="bx bx-lock me-1"></i>Locked</span>'
             : '';
     }
 
@@ -1341,13 +844,25 @@ const renderSODetailsSection = async function(soDetails) {
 
     // Card 4: Total Amount (always)
     const itemCountText = lineItems.length ? `${lineItems.length} item${lineItems.length > 1 ? 's' : ''}` : '';
+    const _soGsKpi = soDetails.gst_summary;
+    const _effectiveTaxKpi = (_soGsKpi && _soGsKpi.totals)
+        ? ['igst_amount','cgst_amount','sgst_amount','ugst_amount','cess_amount'].reduce((s, k) => s + (parseFloat(_soGsKpi.totals[k]) || 0), 0)
+        : (parseFloat(soDetails.tax_amount || 0) + (soDetails.charges || []).reduce((s, ch) => s + (parseFloat(ch.tax_amount) || 0), 0));
+    const kpiGrandTotal = Math.round((
+        parseFloat(soDetails.subtotal || 0)
+        - parseFloat(soDetails.item_discount_total || 0)
+        - parseFloat(soDetails.order_discount_amount || 0)
+        + _effectiveTaxKpi
+        + (soDetails.charges || []).reduce((s, ch) => s + (parseFloat(ch.amount) || 0), 0)
+        + parseFloat(soDetails.round_off_amount || 0)
+    ) * 100) / 100;
     kpiCards.push(`
         <div class="${col}"><div class="card h-100"><div class="card-body p-3">
             <div class="d-flex align-items-start gap-3">
                 <div class="avatar avatar-sm flex-shrink-0"><span class="avatar-initial rounded bg-label-success"><i class="icon-base bx bx-rupee icon-lg"></i></span></div>
                 <div>
                     <div class="detail-kpi-label">Total Amount</div>
-                    <div class="fw-semibold">${formatCurrency(parseFloat(soDetails.grand_total || 0))}</div>
+                    <div class="fw-semibold">${formatCurrency(kpiGrandTotal)}</div>
                     <small class="text-muted">${itemCountText}</small>
                 </div>
             </div>
@@ -1536,17 +1051,41 @@ const renderSODetailsSection = async function(soDetails) {
         `);
     });
 
+    // --- Extra Charges — appended as plain rows in the same tbody (Odoo style) ---
+    const soChargesList = soDetails.charges || [];
+    soChargesList.forEach((ch, ci) => {
+        const taxName    = Array.isArray(ch.tax_info) && ch.tax_info.length > 0 ? ch.tax_info[0].name : '—';
+        const rowNum     = lineItems.length + ci + 1;
+        const delivCells = showDeliveryColumns
+            ? `<td class="text-end text-muted">—</td><td class="text-end text-muted">—</td>`
+            : '';
+        tbody.insertAdjacentHTML('beforeend', `
+            <tr>
+                <td class="ps-3 text-muted">${rowNum}</td>
+                <td><div class="fw-medium">${ch.label}</div></td>
+                <td class="text-end text-muted">—</td>
+                ${delivCells}
+                <td class="text-end">${formatCurrency(ch.amount)}</td>
+                <td class="text-end text-muted">—</td>
+                <td class="text-end">${taxName}</td>
+                <td class="text-end fw-semibold pe-3">${formatCurrency((parseFloat(ch.amount) || 0) + (parseFloat(ch.tax_amount) || 0))}</td>
+            </tr>`);
+    });
+
     // --- Totals ---
     const totalsTable      = document.getElementById('totalsTable');
     const itemDiscTotal    = parseFloat(soDetails.item_discount_total || 0);
     const orderDiscAmt     = parseFloat(soDetails.order_discount_amount || 0);
     const subAfterItemDisc = parseFloat(soDetails.subtotal_after_item_discount || 0);
+    const soCharges        = soDetails.charges || [];
     const taxAmt           = parseFloat(soDetails.tax_amount || 0);
+    const chargesTaxAmt    = soCharges.reduce((s, ch) => s + (parseFloat(ch.tax_amount) || 0), 0);
+    const chargesAmt       = soCharges.reduce((s, ch) => s + (parseFloat(ch.amount) || 0), 0);
 
     let totalsHtml = `
         <tr>
             <td class="ps-0 text-muted">Subtotal</td>
-            <td class="text-end">${formatCurrency(soDetails.subtotal)}</td>
+            <td class="text-end">${formatCurrency(parseFloat(soDetails.subtotal || 0) + chargesAmt)}</td>
         </tr>`;
     if (itemDiscTotal > 0) {
         totalsHtml += `
@@ -1566,11 +1105,36 @@ const renderSODetailsSection = async function(soDetails) {
             <td class="text-end text-danger">−${formatCurrency(orderDiscAmt)}</td>
         </tr>`;
     }
-    totalsHtml += `
-        <tr>
-            <td class="ps-0 text-muted">Tax</td>
-            <td class="text-end">${formatCurrency(taxAmt)}</td>
-        </tr>`;
+    const soGs = soDetails.gst_summary;
+    const effectiveTax = (soGs && soGs.totals)
+        ? ['igst_amount','cgst_amount','sgst_amount','ugst_amount','cess_amount'].reduce((s, k) => s + (parseFloat(soGs.totals[k]) || 0), 0)
+        : (taxAmt + chargesTaxAmt);
+    const displayGrandTotal = Math.round((
+        parseFloat(soDetails.subtotal || 0)
+        - parseFloat(soDetails.item_discount_total || 0)
+        - parseFloat(soDetails.order_discount_amount || 0)
+        + effectiveTax
+        + chargesAmt
+        + parseFloat(soDetails.round_off_amount || 0)
+    ) * 100) / 100;
+
+    if (soGs && soGs.totals) {
+        if (soGs.is_intra_state) {
+            if ((soGs.totals.cgst_amount || 0) > 0)
+                totalsHtml += `<tr><td class="ps-0 text-muted">CGST</td><td class="text-end">${formatCurrency(soGs.totals.cgst_amount)}</td></tr>`;
+            if (soGs.use_ugst && (soGs.totals.ugst_amount || 0) > 0)
+                totalsHtml += `<tr><td class="ps-0 text-muted">UGST</td><td class="text-end">${formatCurrency(soGs.totals.ugst_amount)}</td></tr>`;
+            else if (!soGs.use_ugst && (soGs.totals.sgst_amount || 0) > 0)
+                totalsHtml += `<tr><td class="ps-0 text-muted">SGST</td><td class="text-end">${formatCurrency(soGs.totals.sgst_amount)}</td></tr>`;
+        } else {
+            if ((soGs.totals.igst_amount || 0) > 0)
+                totalsHtml += `<tr><td class="ps-0 text-muted">IGST</td><td class="text-end">${formatCurrency(soGs.totals.igst_amount)}</td></tr>`;
+        }
+        if (soGs.has_cess && (soGs.totals.cess_amount || 0) > 0)
+            totalsHtml += `<tr><td class="ps-0 text-muted">CESS</td><td class="text-end">${formatCurrency(soGs.totals.cess_amount)}</td></tr>`;
+    } else {
+        totalsHtml += `<tr><td class="ps-0 text-muted">Tax</td><td class="text-end">${formatCurrency(taxAmt + chargesTaxAmt)}</td></tr>`;
+    }
     const ro = parseFloat(soDetails.round_off_amount || 0);
     if (ro !== 0) {
         const roSign  = ro < 0 ? '− ' : '+ ';
@@ -1584,7 +1148,7 @@ const renderSODetailsSection = async function(soDetails) {
     totalsHtml += `
         <tr class="border-top">
             <td class="ps-0 fw-semibold pt-2">Grand Total</td>
-            <td class="text-end fw-bold pt-2">${formatCurrency(soDetails.grand_total)}</td>
+            <td class="text-end fw-bold pt-2">${formatCurrency(displayGrandTotal)}</td>
         </tr>`;
     totalsTable.innerHTML = totalsHtml;
 
@@ -1632,6 +1196,16 @@ const renderSODetailsSection = async function(soDetails) {
             moreItems.push(`<li><a class="dropdown-item text-danger so-action-btn" data-action="cancel" href="javascript:void(0)"><i class="icon-base bx bx-x icon-sm me-2"></i>Cancel</a></li>`);
         }
     } else if (soStatus === 'confirmed') {
+        if (soDetails.is_locked) {
+            @if($tenantContext->canDo('sales_orders', 'unlock'))
+            moreItems.push(`<li><a class="dropdown-item so-action-btn" data-action="unlock" href="javascript:void(0)"><i class="icon-base bx bx-lock-open icon-sm me-2"></i>Unlock Order</a></li>`);
+            @endif
+        } else {
+            if (canDo('sales_orders', 'write')) {
+                moreItems.push(`<li><a class="dropdown-item so-action-btn" data-action="edit" href="javascript:void(0)"><i class="icon-base bx bx-edit icon-sm me-2"></i>Edit Order</a></li>`);
+                moreItems.push(`<li><a class="dropdown-item so-action-btn" data-action="lock" href="javascript:void(0)"><i class="icon-base bx bx-lock icon-sm me-2"></i>Lock Order</a></li>`);
+            }
+        }
         if (canDo('sales_deliveries', 'write')) {
             moreItems.push(`<li><a class="dropdown-item so-action-btn" data-action="delivery" href="javascript:void(0)"><i class="icon-base bx bx-package icon-sm me-2"></i>Create Delivery</a></li>`);
         }
@@ -1745,33 +1319,56 @@ const renderSOHistoryItemMeta = function(activityType, meta = {}) {
         </ul>`;
     }
     else if (activityType === 'updated_details') {
-        html = `<ul class="mt-2 mb-2 ps-3 small">`;
-        (Array.isArray(meta) ? meta : []).forEach(item => {
-            if (item.field === 'so_terms' || item.field === 'quotation_terms') return; // rendered separately below
-            let oldVal = item.old_val || '';
-            let newVal = item.new_val || '';
-            if (['order_date', 'expected_delivery_date'].includes(item.field)) {
-                if (oldVal) oldVal = formatMySqlDate(oldVal);
-                if (newVal) newVal = formatMySqlDate(newVal);
-            }
-            const formattedHtml = formatSOFieldChange(oldVal, newVal);
-            if (formattedHtml) {
-                html += `<li>${item.label}: <strong class="text-primary">${formattedHtml}</strong></li>`;
-            }
-        });
-        html += `</ul>`;
+        const firstMeta = Array.isArray(meta) && meta.length > 0 ? meta[0] : null;
+        if (firstMeta && firstMeta.event) {
+            // Charge diff items — render with Add/Update/Delete badges like line items
+            (Array.isArray(meta) ? meta : []).forEach(item => {
+                html += `<div class="small mb-1 mt-2">
+                    <strong>${item.label}</strong>
+                    ${item.event === 'created' ? '<span class="badge bg-label-success ms-1 p-1">Add</span>' : ''}
+                    ${item.event === 'updated' ? '<span class="badge bg-label-warning ms-1 p-1">Update</span>' : ''}
+                    ${item.event === 'deleted' ? '<span class="badge bg-label-danger ms-1 p-1">Delete</span>' : ''}
+                </div>
+                <ul class="mt-1 mb-2 ps-7 small">`;
+                if (item.event === 'created') {
+                    html += `<li class="ps-0">Amount: <span class="text-primary">${item.new_val}</span></li>`;
+                } else if (item.event === 'deleted') {
+                    html += `<li class="ps-0">Amount: <span class="text-danger">${item.old_val}</span></li>`;
+                } else {
+                    html += `<li class="ps-0">Amount: ${formatSOFieldChange(item.old_val, item.new_val)}</li>`;
+                }
+                html += `</ul>`;
+            });
+        } else {
+            // Header field changes — existing rendering
+            html = `<ul class="mt-2 mb-2 ps-3 small">`;
+            (Array.isArray(meta) ? meta : []).forEach(item => {
+                if (item.field === 'so_terms' || item.field === 'quotation_terms') return;
+                let oldVal = item.old_val || '';
+                let newVal = item.new_val || '';
+                if (['order_date', 'expected_delivery_date'].includes(item.field)) {
+                    if (oldVal) oldVal = formatMySqlDate(oldVal);
+                    if (newVal) newVal = formatMySqlDate(newVal);
+                }
+                const formattedHtml = formatSOFieldChange(oldVal, newVal);
+                if (formattedHtml) {
+                    html += `<li>${item.label}: <strong class="text-primary">${formattedHtml}</strong></li>`;
+                }
+            });
+            html += `</ul>`;
 
-        // T&C — render at the end as labeled content blocks
-        const soTermsChange = (Array.isArray(meta) ? meta : []).find(item => item.field === 'so_terms' || item.field === 'quotation_terms');
-        if (soTermsChange) {
-            html += `<div class="small mt-2 fw-semibold text-muted">${soTermsChange.label}</div>`;
-            if (soTermsChange.new_val) {
-                html += `<div class="small text-muted mb-1">New Terms:</div>
-                         <div class="small border rounded p-2 mb-2 bg-light">${soTermsChange.new_val}</div>`;
-            }
-            if (soTermsChange.old_val) {
-                html += `<div class="small text-muted mb-1">Old Terms:</div>
-                         <div class="small border rounded p-2 mb-2 bg-light text-muted">${soTermsChange.old_val}</div>`;
+            // T&C — render at the end as labeled content blocks
+            const soTermsChange = (Array.isArray(meta) ? meta : []).find(item => item.field === 'so_terms' || item.field === 'quotation_terms');
+            if (soTermsChange) {
+                html += `<div class="small mt-2 fw-semibold text-muted">${soTermsChange.label}</div>`;
+                if (soTermsChange.new_val) {
+                    html += `<div class="small text-muted mb-1">New Terms:</div>
+                             <div class="small border rounded p-2 mb-2 bg-light">${soTermsChange.new_val}</div>`;
+                }
+                if (soTermsChange.old_val) {
+                    html += `<div class="small text-muted mb-1">Old Terms:</div>
+                             <div class="small border rounded p-2 mb-2 bg-light text-muted">${soTermsChange.old_val}</div>`;
+                }
             }
         }
     }
@@ -1842,6 +1439,13 @@ const renderSOHistoryItemMeta = function(activityType, meta = {}) {
         html += `<li>Subject: <strong class="text-primary">${meta.subject || '-'}</strong></li>`;
         html += '</ul>';
         html += buildAttachmentList(meta.attachments || []);
+    }
+    else if (activityType === 'unlocked') {
+        if (meta.reason) {
+            html = `<ul class="mt-2 mb-2 ps-3 small">
+                <li>Reason: <strong class="text-primary">${meta.reason}</strong></li>
+            </ul>`;
+        }
     }
 
     return html;
@@ -1932,13 +1536,18 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 
+const _lockConfirmedSo = @json((bool)(int)(new Service_CompanySettings(tenantContext()))->get('lock_confirmed_so', 1));
+
 const soActionHandlers = {
     'edit': (soId) => openSalesOrderFormDrawer(soId),
     'confirmed': (soId) => {
+        const msg = _lockConfirmedSo
+            ? 'Confirm this order? It will be locked for editing once confirmed. Use Unlock Order from the More menu if changes are needed later.'
+            : 'Confirm this order? This action cannot be reversed — the order can only be cancelled if changes are needed.';
         showConfirmation(
-            'Confirmed order cannot be edited. It can be cancelled and recreated if changes are needed.',
+            msg,
             'question',
-            { text: 'Confirm', class: 'btn-primary', callback: () => updateSalesOrderStatus(soId, 'confirmed') },
+            { text: 'Confirm Order', class: 'btn-primary', callback: () => updateSalesOrderStatus(soId, 'confirmed') },
             { text: 'Cancel' }
         );
     },
@@ -1979,6 +1588,47 @@ const soActionHandlers = {
     },
     'edit-quotation':   (soId) => openSalesOrderFormDrawer(parseInt(soId), {mode: 'lead_quotation', leadId: 0}),
     'create-return':    (soId) => openSalesReturnFormDrawer(0, parseInt(soId)),
+    'lock': (soId) => {
+        showConfirmation(
+            'The order will be locked. All financial changes (items, prices, extra charges) will require an unlock.',
+            'question',
+            { text: 'Lock Order', class: 'btn-primary', callback: async () => {
+                try {
+                    await api.post(`/sales/orders/${soId}/lock`);
+                    notyf.success('Order locked.');
+                    refreshSalesOrderDetails(soId);
+                    refreshSalesOrderHistory(soId);
+                } catch (err) {
+                    handleApiError(err);
+                }
+            }},
+            { text: 'Cancel' }
+        );
+    },
+    'unlock': async (soId) => {
+        const reason = await new Promise(resolve => {
+            showFormDialog({
+                title: 'Unlock Order',
+                fields: [
+                    { key: 'reason', label: 'Reason for unlocking', type: 'textarea', required: true, placeholder: 'Enter reason...' }
+                ],
+                confirmText: 'Unlock',
+                confirmClass: 'btn-warning',
+                callback: (data) => resolve(data.reason || ''),
+                cancelCallback: () => resolve(null),
+            });
+        });
+        if (reason === null) return;
+        if (!reason.trim()) { notyf.error('A reason is required to unlock the order.'); return; }
+        try {
+            await api.post(`/sales/orders/${soId}/unlock`, { reason });
+            notyf.success('Order unlocked.');
+            refreshSalesOrderDetails(soId);
+            refreshSalesOrderHistory(soId);
+        } catch (err) {
+            handleApiError(err);
+        }
+    },
 };
 
 
@@ -2149,6 +1799,7 @@ const handleSendEmail = async function() {
                 refreshSalesOrderHistory(_soDetails.id);
             }
         } else {
+            refreshSalesOrderDetails(_emailDocId);
             refreshSalesOrderHistory(_emailDocId);
         }
     } catch (error) {

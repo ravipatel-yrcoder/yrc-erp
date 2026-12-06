@@ -13,6 +13,7 @@
             <h4 class="mb-0">Proforma Invoice <span class="text-muted fw-normal fs-5" id="pfDocCode"></span></h4>
             <span id="pfStatusBadge"></span>
             <span id="pfOutdatedBadge"></span>
+            <span id="pfHeaderEditBtnSlot"></span>
         </div>
     </div>
 
@@ -29,6 +30,23 @@
     <!-- Main layout: col-md-9 content + col-md-3 timeline -->
     <div class="row g-4">
         <div class="col-md-9">
+
+            <!-- Outdated Banner -->
+            <div id="pfOutdatedBanner" class="alert alert-warning d-none mb-4" role="alert">
+                <div class="d-flex align-items-start gap-3">
+                    <i class="icon-base bx bx-error-circle flex-shrink-0 mt-1"></i>
+                    <div class="flex-grow-1">
+                        <div class="fw-semibold">This proforma may no longer reflect the current sales order.</div>
+                        <div class="text-muted small">The sales order was updated after this proforma was created.</div>
+                    </div>
+                    <div class="d-flex gap-2 flex-shrink-0">
+                        <a id="pfRefreshProformaBtn" href="#" class="btn btn-sm btn-warning">Refresh Proforma</a>
+                        @if($tenantContext->canAccess('proforma_invoices'))
+                        <button type="button" class="btn btn-sm btn-outline-secondary" id="pfDismissOutdatedBtn">Dismiss</button>
+                        @endif
+                    </div>
+                </div>
+            </div>
 
             <!-- KPI Cards -->
             <div class="row g-4 mb-4">
@@ -219,6 +237,7 @@
                                         <td class="px-0 text-end" id="pfTax">-</td>
                                     </tr>
                                 </tbody>
+                                <tbody id="pfChargesGroup"></tbody>
                                 <tbody>
                                     <tr class="d-none" id="pfRoundOffRow">
                                         <th class="ps-0 text-muted w-px-300">Round Off</th>
@@ -264,6 +283,10 @@
     </div>
 
 </div>
+
+@if($tenantContext->canDo('proforma_invoices', 'create') && Service_CompanySettings::isProformaInvoiceEnabled(tenantContext()->companyId))
+@include('app.components.drawers.proforma-invoices.add-edit', ['pfContext' => 'pi'])
+@endif
 
 <!-- Email Composer Modal -->
 @if($tenantContext->canDo('proforma_invoices', 'send_email'))
@@ -371,6 +394,26 @@ const buildPfAttachmentList = (attachments) => {
 };
 
 const renderPfHistoryItemMeta = (logType, meta) => {
+    if (logType === 'updated' && meta) {
+        const rows = [];
+        if (meta.items) {
+            const fLabels = { quantity: 'Qty', unit_price: 'Price', discount_amount: 'Discount' };
+            meta.items.forEach(change => {
+                const fLabel = fLabels[change.field] || change.field;
+                rows.push(`<li><strong>${change.product_name}</strong> — ${fLabel}: <span class="text-muted">${change.old_val}</span> → <span class="text-primary">${change.new_val}</span></li>`);
+            });
+        }
+        if (meta.charges) {
+            meta.charges.forEach(c => {
+                const eLabel = { created: 'Added', updated: 'Changed', deleted: 'Removed' }[c.event] || c.event;
+                if (c.event === 'deleted') rows.push(`<li>Charge "${c.label}" ${eLabel}</li>`);
+                else if (c.event === 'created') rows.push(`<li>Charge "${c.label}" ${eLabel}: <span class="text-primary">${c.new_val}</span></li>`);
+                else rows.push(`<li>Charge "${c.label}" ${eLabel}: <span class="text-muted">${c.old_val}</span> → <span class="text-primary">${c.new_val}</span></li>`);
+            });
+        }
+        if (rows.length) return `<ul class="mt-2 mb-2 ps-3 small">${rows.join('')}</ul>`;
+        return '';
+    }
     if (logType !== 'sent' || !meta) return '';
     let html = '<ul class="mt-2 mb-2 ps-3 small">';
     if (meta.to)      html += `<li>To: <strong class="text-primary">${meta.to}</strong></li>`;
@@ -396,8 +439,14 @@ const renderPfActionButtons = (pf) => {
     </button>`;
 
     const moreItems = [];
+    @if($tenantContext->canDo('proforma_invoices', 'create') && Service_CompanySettings::isProformaInvoiceEnabled(tenantContext()->companyId))
+    if (pf.status !== 'cancelled') {
+        moreItems.push(`<li><a class="dropdown-item" href="javascript:void(0);" onclick="openEditProforma(${pf.id}, ${pf.sales_order_id})"><i class="icon-base bx bx-edit icon-sm me-2"></i>Edit Proforma</a></li>`);
+    }
+    @endif
     @if($tenantContext->canDo('proforma_invoices', 'send_email'))
     if (pf.status === 'draft') {
+        if (moreItems.length) moreItems.push('<li><hr class="dropdown-divider"></li>');
         moreItems.push(`<li><a class="dropdown-item pf-action-btn" data-action="mark_sent" href="javascript:void(0);"><i class="icon-base bx bx-check icon-sm me-2"></i>Mark as Sent</a></li>`);
     }
     @endif
@@ -425,7 +474,16 @@ const renderPfDetails = (pf) => {
     document.getElementById('pfDocCode').textContent = pf.proforma_number ? `— #${pf.proforma_number}` : '';
 
     // Header badges
-    renderDetailStatusBadge(document.getElementById('pfStatusBadge'), null, pfStatusMap, pf.status);
+    renderDetailStatusBadge(
+        document.getElementById('pfStatusBadge'),
+        document.getElementById('pfHeaderEditBtnSlot'),
+        pfStatusMap,
+        pf.status,
+        { show: @json($tenantContext->canDo('proforma_invoices', 'create') && Service_CompanySettings::isProformaInvoiceEnabled(tenantContext()->companyId)) && pf.status !== 'cancelled', btnClass: '', action: 'edit' }
+    );
+    const pfHeaderSlotBtn = document.querySelector('#pfHeaderEditBtnSlot button');
+    if (pfHeaderSlotBtn) pfHeaderSlotBtn.onclick = () => openEditProforma(pf.id, pf.sales_order_id);
+
     document.getElementById('pfOutdatedBadge').innerHTML = (pf.is_outdated && pf.status !== 'cancelled')
         ? '<span class="badge bg-label-warning ms-1">Outdated</span>'
         : '';
@@ -489,6 +547,21 @@ const renderPfDetails = (pf) => {
 
     // Action buttons
     renderPfActionButtons(pf);
+
+    // Outdated banner
+    const pfOutdatedBanner = document.getElementById('pfOutdatedBanner');
+    const pfRefreshBtn     = document.getElementById('pfRefreshProformaBtn');
+    if (pfOutdatedBanner) {
+        pfOutdatedBanner.classList.toggle('d-none', !(pf.is_outdated && pf.status !== 'cancelled'));
+    }
+    if (pfRefreshBtn) {
+        @if($tenantContext->canDo('proforma_invoices', 'create') && Service_CompanySettings::isProformaInvoiceEnabled(tenantContext()->companyId))
+        pfRefreshBtn.href = 'javascript:void(0);';
+        pfRefreshBtn.onclick = () => openRefreshProforma(pf.id, pf.sales_order_id);
+        @else
+        pfRefreshBtn.href = `/sales/orders/${pf.sales_order_id}/?refresh_pi=${pf.id}`;
+        @endif
+    }
 
     // Customer card
     document.getElementById('pfCardCustomer').textContent = pf.customer_name || '—';
@@ -568,6 +641,8 @@ const renderPfDetails = (pf) => {
 
     // Items table
     const tbody = document.querySelector('#pfItemsTable tbody');
+    const pfChargesList = pf.charges || [];
+    const chargesAmt    = pfChargesList.reduce((s, ch) => s + (parseFloat(ch.amount) || 0), 0);
     if (!pf.items || !pf.items.length) {
         tbody.innerHTML = `<tr><td colspan="8" class="text-center text-muted py-3">No items</td></tr>`;
     } else {
@@ -592,11 +667,27 @@ const renderPfDetails = (pf) => {
                 <td class="text-end fw-medium">${formatCurrency(lineAmt)}</td>
             </tr>`;
         });
+        // Charges as plain numbered rows (Odoo style — their tax is already in IGST/CGST/SGST totals)
+        pfChargesList.forEach((ch, ci) => {
+            const taxName  = Array.isArray(ch.tax_info) && ch.tax_info.length > 0 ? ch.tax_info[0].name : '—';
+            const rowNum   = pf.items.length + ci + 1;
+            const chLineAmt = isRcm ? ch.amount : (parseFloat(ch.amount) || 0) + (parseFloat(ch.tax_amount) || 0);
+            html += `<tr>
+                <td>${rowNum}</td>
+                <td><div class="fw-medium">${ch.label}</div></td>
+                <td class="text-muted">—</td>
+                <td class="text-end text-muted">—</td>
+                <td class="text-end">${formatCurrency(ch.amount)}</td>
+                <td class="text-end text-muted">—</td>
+                <td class="text-end">${taxName}</td>
+                <td class="text-end fw-medium">${formatCurrency(chLineAmt)}</td>
+            </tr>`;
+        });
         tbody.innerHTML = html;
     }
 
     // Totals
-    document.getElementById('pfSubtotal').textContent  = formatCurrency(pf.subtotal);
+    document.getElementById('pfSubtotal').textContent  = formatCurrency(parseFloat(pf.subtotal) + chargesAmt);
     document.getElementById('pfGrandTotal').textContent = formatCurrency(parseFloat(pf.grand_total));
     document.getElementById('pfRcmTotalsNote')?.classList.toggle('d-none', !pf.reverse_charge);
 
@@ -605,7 +696,8 @@ const renderPfDetails = (pf) => {
         const gs  = pf.gst_summary;
         const rcm = pf.reverse_charge ? ' <span class="badge p-1 fs-tiny bg-label-primary">RCM</span>' : '';
         let html = '';
-        if (gs.totals.taxable_amount > 0 && Math.abs(gs.totals.taxable_amount - parseFloat(pf.subtotal)) > 0.001) {
+        const pfDisplayedSubtotal = parseFloat(pf.subtotal || 0) + chargesAmt;
+        if (gs.totals.taxable_amount > 0 && Math.abs(gs.totals.taxable_amount - pfDisplayedSubtotal) > 0.001) {
             html += `<tr><th class="ps-0 text-muted fw-normal w-px-300">Taxable Amount</th><td class="px-0 text-end">${formatCurrency(gs.totals.taxable_amount)}</td></tr>`;
         }
         if (gs.is_intra_state) {
@@ -629,6 +721,11 @@ const renderPfDetails = (pf) => {
     else                    { itemDiscRow?.classList.add('d-none'); }
     if (orderDiscTotal > 0) { document.getElementById('pfOrderDisc').textContent = '- ' + formatCurrency(orderDiscTotal); orderDiscRow?.classList.remove('d-none'); }
     else                    { orderDiscRow?.classList.add('d-none'); }
+
+    // Charges are rendered as plain rows in the items table (Odoo style);
+    // their tax is already merged into IGST/CGST/SGST totals — nothing to show here.
+    const pfChargesGroup = document.getElementById('pfChargesGroup');
+    if (pfChargesGroup) pfChargesGroup.innerHTML = '';
 
     const roundOff    = parseFloat(pf.round_off_amount || 0);
     const roundOffRow = document.getElementById('pfRoundOffRow');
@@ -788,6 +885,17 @@ const loadPf = async () => {
 
 document.addEventListener('DOMContentLoaded', function() {
     loadPf();
+
+    document.getElementById('pfDismissOutdatedBtn')?.addEventListener('click', async function() {
+        try {
+            await api.post(`/sales/proforma-invoices/${pfId}/dismiss-outdated`);
+            document.getElementById('pfOutdatedBanner').classList.add('d-none');
+            document.getElementById('pfOutdatedBadge').innerHTML = '';
+            if (_pfData) _pfData.is_outdated = false;
+        } catch (err) {
+            handleApiError(err);
+        }
+    });
 
     @if($tenantContext->canDo('proforma_invoices', 'send_email'))
     _pfEmailModal = new bootstrap.Modal(document.getElementById('pfEmailModal'), {
