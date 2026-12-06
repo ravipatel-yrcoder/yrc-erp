@@ -550,7 +550,20 @@ return [
                 "name"        => "single-proforma-invoice",
                 "action"      => "entity",
                 "access_keys" => ["proforma_invoices"],
+                "methods"     => ["GET", "POST"],
+            ],
+            [
+                "pattern"     => "/sales/proforma-invoices/:id/edit-context",
+                "name"        => "pf-edit-context",
+                "action"      => "editContext",
+                "access_keys" => ["proforma_invoices"],
                 "methods"     => ["GET"],
+            ],
+            [
+                "pattern"     => "/sales/proforma-invoices/:id/dismiss-outdated",
+                "action"      => "dismissOutdated",
+                "access_keys" => ["proforma_invoices"],
+                "methods"     => ["POST"],
             ],
             [
                 "pattern"     => "/sales/proforma-invoices/:id/cancel",

@@ -17,6 +17,13 @@ class Api_SalesproformainvoicesController extends TinyPHP_Controller {
     }
 
 
+    public function editContextAction(TinyPHP_Request $request) {
+        $id   = $request->getInput("id", "Int", 0);
+        $data = $this->service()->getEditContext($id);
+        return response($data)->sendJson();
+    }
+
+
     public function createAction(TinyPHP_Request $request) {
         $payload = $request->getInputs();
         $soId    = (int) ($payload['sales_order_id'] ?? 0);
@@ -39,8 +46,25 @@ class Api_SalesproformainvoicesController extends TinyPHP_Controller {
 
     public function entityAction(TinyPHP_Request $request) {
         $id = $request->getInput("id", "Int", 0);
+
+        if ($request->isMethod("post")) {
+            $payload = $request->getInputs();
+            $result  = $this->service()->update($id, $payload);
+            if ($result['success']) {
+                return response($result['data'], "Proforma invoice updated successfully")->sendJson();
+            }
+            return response([], "Failed to update proforma invoice", 422)->errors($result['errors'])->sendJson();
+        }
+
         $data = $this->service()->get($id);
         return response($data)->sendJson();
+    }
+
+
+    public function dismissOutdatedAction(TinyPHP_Request $request) {
+        $id = $request->getInput("id", "Int", 0);
+        $this->service()->dismissOutdated($id);
+        return response([], "Outdated flag dismissed")->sendJson();
     }
 
 

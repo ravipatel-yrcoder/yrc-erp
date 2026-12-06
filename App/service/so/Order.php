@@ -1921,13 +1921,53 @@ class Service_So_Order extends Service_Base {
             $computed = $this->computeDocumentTotals($so, $savedItemBases, $orderDiscountInfoRaw, $payload);
             $this->applyComputedToItems($savedItemBases, $computed['items']);
             $this->updateSOTotals($soId, $computed);
+
+            $oldChargesSnap = $this->db->fetchAll(
+                "SELECT label, amount FROM sales_order_extra_charges WHERE company_id = ? AND sales_order_id = ? ORDER BY sort_order ASC, id ASC",
+                [$this->context->companyId, $soId]
+            );
+            $oldChargesByLabel = [];
+            foreach ($oldChargesSnap as $c) {
+                $oldChargesByLabel[trim($c->label)] = (float) $c->amount;
+            }
+
             $this->saveCharges($soId, (array) ($payload['so_charges'] ?? []), $computed);
+
+            $newChargesByLabel = [];
+            foreach ((array) ($payload['so_charges'] ?? []) as $c) {
+                $lbl = trim($c['label'] ?? '');
+                $amt = (float) ($c['amount'] ?? 0);
+                if ($lbl !== '' && $amt > 0) {
+                    $newChargesByLabel[$lbl] = $amt;
+                }
+            }
+            $chargeLog = [];
+            foreach ($newChargesByLabel as $lbl => $amt) {
+                if (!isset($oldChargesByLabel[$lbl])) {
+                    $chargeLog[] = ['field' => 'charge', 'event' => 'created', 'label' => $lbl, 'old_val' => '', 'new_val' => number_format($amt, 2)];
+                } elseif (abs($oldChargesByLabel[$lbl] - $amt) > 0.001) {
+                    $chargeLog[] = ['field' => 'charge', 'event' => 'updated', 'label' => $lbl, 'old_val' => number_format($oldChargesByLabel[$lbl], 2), 'new_val' => number_format($amt, 2)];
+                }
+            }
+            foreach ($oldChargesByLabel as $lbl => $amt) {
+                if (!isset($newChargesByLabel[$lbl])) {
+                    $chargeLog[] = ['field' => 'charge', 'event' => 'deleted', 'label' => $lbl, 'old_val' => number_format($amt, 2), 'new_val' => ''];
+                }
+            }
 
             if (!empty($updateLog)) {
                 $this->logHistory($soId, [
                     'log_type' => 'updated_line_items',
                     'title' => $isOpenQuotation ? 'Quotation line items updated' : 'Line items updated',
                     'meta' => $updateLog,
+                ]);
+            }
+
+            if (!empty($chargeLog)) {
+                $this->logHistory($soId, [
+                    'log_type' => 'updated_details',
+                    'title'    => $isOpenQuotation ? 'Quotation extra charges updated' : 'Extra charges updated',
+                    'meta'     => $chargeLog,
                 ]);
             }
 

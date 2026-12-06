@@ -202,6 +202,9 @@
             <td class="text-right"><?= $fmtCurr((float)$charge['amount'] + (float)($charge['tax_amount'] ?? 0)) ?></td>
         </tr>
         <?php endforeach; ?>
+        <?php $emptyRows = max(0, 10 - count($items) - count($charges)); for ($p = 0; $p < $emptyRows; $p++): ?>
+        <tr class="<?= ((count($items) + count($charges) + $p) % 2 !== 0) ? 'even-row' : '' ?>"><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
+        <?php endfor; ?>
     </tbody>
 </table>
 

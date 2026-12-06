@@ -3318,3 +3318,34 @@ INSERT IGNORE INTO `permissions` (`feature_id`, `action`, `label`)
 SELECT f.id, 'unlock', 'Unlock'
 FROM `features` f
 WHERE f.`key` IN ('sales_orders', 'purchase_orders');
+
+-- Add missing log_type values to sales_order_history
+-- locked/unlocked from Order.php lock/unlock methods
+-- quotation_* from Order.php quotation status transitions
+-- proforma_* from ProformaInvoice.php SO-side history entries
+ALTER TABLE `sales_order_history`
+  MODIFY COLUMN `log_type` enum(
+    'created','updated_details','updated_line_items','status_changed',
+    'dn_created','dn_updated','dn_status_changed','email_sent',
+    'return_created','return_updated','return_status_changed',
+    'locked','unlocked',
+    'quotation_created','quotation_confirmed','quotation_cancelled',
+    'proforma_created','proforma_cancelled','proforma_outdated','proforma_updated'
+  ) NOT NULL;
+
+-- Add 'updated' to sales_proforma_invoice_history log_type (for PI edit feature)
+ALTER TABLE `sales_proforma_invoice_history`
+  MODIFY COLUMN `log_type` enum('created','sent','cancelled','outdated','updated') NOT NULL;
+
+-- Normalize proforma_invoices permissions to match SO/PO pattern:
+-- 'write' covers both create and edit; existing 'create' grants are backfilled to 'write'
+INSERT IGNORE INTO `permissions` (`feature_id`, `action`, `label`)
+SELECT id, 'write', 'Create / Edit' FROM `features` WHERE `key` = 'proforma_invoices';
+
+INSERT IGNORE INTO `role_permissions` (`role_id`, `permission_id`, `data_scope`)
+SELECT rp.role_id, pWrite.id, rp.data_scope
+FROM `role_permissions` rp
+JOIN `permissions` pOld   ON pOld.id  = rp.permission_id
+JOIN `features`   f       ON f.id     = pOld.feature_id
+JOIN `permissions` pWrite ON pWrite.feature_id = f.id AND pWrite.action = 'write'
+WHERE f.`key` = 'proforma_invoices' AND pOld.action = 'create';
